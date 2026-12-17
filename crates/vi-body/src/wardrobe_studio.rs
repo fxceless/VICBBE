@@ -1,10 +1,10 @@
-//! 100% native in-game Safehouse Wardrobe `"Body Studio"` Tab (`SHOP_MENU`, `0x4CE0_2008`).
+//! 100% Native GTA 6 Safehouse Wardrobe `"Body Studio"` Tab (`SHOP_MENU`, `0x4CE0_2008`).
 //!
 //! Injects a native `"Body Studio"` tab (`0xBEBE_6000`, disjoint from `wardrobe.rs`'s `0xBEBE_3000`/`4000`)
-//! into the game's actual Safehouse Wardrobe (`NODE_WARDROBE = 0x8B4A_FEEF`, `CAT_WARDROBE = 0xD1F7_F979`)
+//! into GTA 6's actual Safehouse Wardrobe (`NODE_WARDROBE = 0x8B4A_FEEF`, `CAT_WARDROBE = 0xD1F7_F979`)
 //! for **Mandy, Vicky, Lucia, AND Jason**.
 //!
-//! While standing in front of the game's real Wardrobe camera (with native 360° character rotation,
+//! While standing in front of GTA 6's real Wardrobe camera (with native 360° character rotation,
 //! native inspect zoom, real lighting, real skin, and real clothes/nude state):
 //! - Up/Down (D-Pad / Arrows / Mouse): focus any body slider or preset row.
 //! - Left/Right (`ADJUST_STEPPER` / `Cycle` / D-Pad Left-Right / Arrow Left-Right): scrub the
@@ -32,7 +32,7 @@ use crate::rva::{self, base, is_valid_ptr, rd};
 use crate::state;
 use crate::wardrobe_naked;
 
-// Verified the Xbox title (1.0.2.1) Wardrobe / SHOP_MENU RVAs & prologues (proven live in `wardrobe.rs` & `undress.rs`).
+// Verified GTA 6 (1.0.2.1) Wardrobe / SHOP_MENU RVAs & prologues (proven live in `wardrobe.rs` & `undress.rs`).
 const RVA_CATALOG_TREE: usize = 0x0ABB_8E50;
 const RVA_CAT_FIND_ROOT: usize = 0x05EB_BD30;
 const RVA_CAT_SUBCATS: usize = 0x03E9_B500;
@@ -62,7 +62,7 @@ const NATIVES_UNLOCK_ENTRY: &[u8] = &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10];
 pub(crate) const SHOP_ROOT: u32 = 0x37A2_5411;
 
 // Catalog & SHOP_MENU hashes (verified live from `CatalogTree` `[base + 0x0ABB_8E50]`).
-// the Xbox title maintains separate Safehouse Wardrobe `CatalogRoot`s for Lucia and Jason:
+// GTA 6 maintains separate Safehouse Wardrobe `CatalogRoot`s for Lucia and Jason:
 //   - `0xD1F7_F979`: Lucia / Mandy / Vicki full Safehouse Wardrobe (`NODE_WARDROBE`, 6 base tabs)
 //   - `0x5843_69CB`: Jason full Safehouse Wardrobe (`NODE_WARDROBE`, 6 base tabs, 5 visible)
 const CAT_WARDROBE_LUCIA: u32 = 0xD1F7_F979;
@@ -494,6 +494,8 @@ pub(crate) fn set_in_our_refresh(v: bool) {
     IN_OUR_REFRESH.with(|f| f.set(v));
 }
 static IN_WARDROBE: AtomicBool = AtomicBool::new(false);
+// UI callback only disarms the session; commit/cleanup runs outside that callback.
+static WARDROBE_CLOSE_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOP_CTX: AtomicUsize = AtomicUsize::new(0);
 static RESCAN_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_RESCAN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1223,7 +1225,7 @@ extern "C" fn on_ui_list_cb(root_hash: u32, list_obj: usize, index: u32, op: u32
     }
 }
 
-/// Looks up `SHOP_ROOT` (`0x37A2_5411`) directly in the game's global UI binding manager
+/// Looks up `SHOP_ROOT` (`0x37A2_5411`) directly in GTA 6's global UI binding manager
 /// (`[base + 0x09E2_4DA8]`, verified from `0x140787A40` / `0x140787B50` / `0x1456B6C80`),
 /// reads the GC-tracked handle at `binding + 0x4C0` (`ScriptRootNode + 0x4C8`, verified from
 /// `0x141CB7F30` & `0x1459D443C`), and resolves its **current live GC address** via
@@ -1292,7 +1294,7 @@ pub(crate) fn resolve_live_shop_root(ctx_hint: usize) -> Option<(usize, usize, u
 }
 
 /// Resolves the **current live GC address** of `SHOP_ROOT` (`shop_controller_menu`) directly from
-/// the game's global UI binding table (`RVA_UI_MGR_PTR`), scores each candidate list independently,
+/// GTA 6's global UI binding table (`RVA_UI_MGR_PTR`), scores each candidate list independently,
 /// and commits **only** the winning primary `ItemSource` list (`mask & 0x400` at `+0x28`) into
 /// `LIVE_ITEMS`. 100% read-only (`ReadProcessMemory`, never mutates `LIVE_ITEMS` mid-walk).
 fn rescan_shop_root_for_rows(ctx_hint: usize, trigger_redraw: bool) -> usize {
@@ -1450,10 +1452,13 @@ extern "C" fn on_ui_event_cb(rdx: usize, r8: usize) {
         return;
     }
     let mut in_w = IN_WARDROBE.load(Ordering::Relaxed);
-    if in_w && scan_and_capture(false, root_hash, r8, true, 0, u32::MAX) {
+    if root_hash != SHOP_ROOT {
+        if in_w {
+            let _ = scan_and_capture(false, root_hash, r8, true, 0, u32::MAX);
+        }
         return;
     }
-    if root_hash != SHOP_ROOT {
+    if WARDROBE_CLOSE_PENDING.load(Ordering::Acquire) {
         return;
     }
     // Detect `StartCategoryIndex / CategoryListVisible / CategoryList` block (`wardrobe.rs:1817-1823`).
@@ -1468,11 +1473,14 @@ extern "C" fn on_ui_event_cb(rdx: usize, r8: usize) {
                 let vis_count = (cl[2] & 0xFFFF_FFFF) as usize;
                 if vis_count == 0 {
                     // Wardrobe/shop menu cleared its CategoryList (menu closed).
-                    if in_w && !SESSION.try_lock().is_ok_and(|s| s.on_body_tab) {
+                    if in_w {
+                        // This must also close an active Body Studio session.
+                        // Do not save presets or invoke native UI code from the UI callback.
                         IN_WARDROBE.store(false, Ordering::Release);
-                        if let Ok(mut s) = SESSION.try_lock() {
-                            s.in_wardrobe = false;
-                        }
+                        WARDROBE_CLOSE_PENDING.store(true, Ordering::Release);
+                        RESCAN_AFTER_MS.store(0, Ordering::Release);
+                        NEED_SHOP_REDRAW.store(false, Ordering::Release);
+                        tracing::info!("vi_body COMPAT V4: CategoryList cleared; closing wardrobe");
                     }
                     return;
                 }
@@ -1581,6 +1589,9 @@ extern "C" fn on_ui_event_cb(rdx: usize, r8: usize) {
     if ctx != 0 {
         SHOP_CTX.store(ctx, Ordering::Release);
     }
+    if scan_and_capture(false, root_hash, r8, true, 0, u32::MAX) {
+        return;
+    }
     // Check if `r8` itself holds a pointer to a GC script list or row object.
     if let Some(ptr) = read_safe::<usize>(r8) {
         if (0x1_0000_0000..0x7FFF_FFFF_FFFF).contains(&ptr) {
@@ -1640,7 +1651,10 @@ extern "C" fn on_ui_reply_cb(rdx: usize, r8: usize) {
 /// Scaleform via `RVA_UI_REFRESH_FIELD` (`0x1444D1200`), `RVA_UI_REFRESH_OBJECT` (`0x1444D11D0`),
 /// and `RVA_UI_LIST_CHANGED` (`0x1444D1230`, `CollectionChanged op=5 ItemChanged`).
 fn flush_live_shop_redraw() {
-    if IN_FLUSH_REDRAW.with(|f| f.get()) || !NEED_SHOP_REDRAW.load(Ordering::Acquire) {
+    if IN_FLUSH_REDRAW.with(|f| f.get()) || !NEED_SHOP_REDRAW.load(Ordering::Acquire)
+        || !IN_WARDROBE.load(Ordering::Acquire)
+        || WARDROBE_CLOSE_PENDING.load(Ordering::Acquire)
+    {
         return;
     }
     let cur_ctx = current_script_ctx();
@@ -2031,7 +2045,7 @@ fn save_target_name(slot: CharacterSlot, selected_slug: Option<&str>, draft_name
 
 fn format_row_label(row: WardrobeRowKind, view: &LabelView, draft: &BodyPreset) -> String {
     let slot = view.slot;
-    // Never wrap text in `< ... >`: the game's Scaleform text parser treats `<...>` as HTML/XML tags!
+    // Never wrap text in `< ... >`: GTA 6's Scaleform text parser treats `<...>` as HTML/XML tags!
     match row {
         WardrobeRowKind::PresetCycle => {
             if view.saved_flash {
@@ -2462,7 +2476,7 @@ fn select_row(idx: usize, now_ms: u64) {
         .map(|s| s.active_slot)
         .unwrap_or_else(|_| active_player_slot());
     let Some(&row) = rows_for_slot(slot).get(idx) else { return };
-    // Debounce because the Xbox title fires both `EV_ITEM_SELECTED` and `EV_SCREEN_HOTKEY(Select)` on one press!
+    // Debounce because GTA 6 fires both `EV_ITEM_SELECTED` and `EV_SCREEN_HOTKEY(Select)` on one press!
     {
         let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         if now_ms.saturating_sub(s.last_select_ms) < 180 {
@@ -2865,9 +2879,18 @@ fn enter_body_tab(now_ms: u64) {
         .map(|(slug, _)| slug.clone())
         .unwrap_or_default();
     let mut s = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if !s.in_wardrobe || !IN_WARDROBE.load(Ordering::Acquire)
+        || WARDROBE_CLOSE_PENDING.load(Ordering::Acquire)
+    {
+        return;
+    }
     if !s.on_body_tab {
         s.active_slot = slot;
         s.focused_idx = 0;
+        s.prev_lr = 0;
+        s.hold_started_ms = 0;
+        s.last_step_ms = 0;
+        s.last_select_ms = 0;
         s.preset_cycle_idx = cycle_idx;
         s.selected_slug = Some(valid_slug);
         s.modified_sliders = false;
@@ -2895,7 +2918,7 @@ fn enter_body_tab(now_ms: u64) {
         }
         wardrobe_naked::on_body_tab_entered(now_ms);
         // Schedule a one-shot safe `SHOP_ROOT` / `ItemSource` scan 220ms after entering
-        // `Body Studio` (once the Xbox title finishes populating the subcategory row objects).
+        // `Body Studio` (once GTA 6 finishes populating the subcategory row objects).
         RESCAN_AFTER_MS.store(now_ms.saturating_add(220), Ordering::Release);
         tracing::info!("vi_body: entered native Wardrobe 'Body Studio' tab for {}", slot.display_name());
     }
@@ -2915,6 +2938,14 @@ fn leave_body_tab(reason: &str) {
         commit_current_draft(crate::now_ms(), false);
     }
     state::set_ingame_draft(None);
+    if let Ok(mut s) = SESSION.lock() {
+        s.saved_notice_until = 0;
+        s.saved_notice_text = None;
+        s.notice_was_active = false;
+        s.prev_lr = 0;
+        s.hold_started_ms = 0;
+    }
+    RESCAN_AFTER_MS.store(0, Ordering::Release);
     clear_live_items();
     for d in &ROW_DIRTY {
         d.store(false, Ordering::Release);
@@ -2923,10 +2954,35 @@ fn leave_body_tab(reason: &str) {
     tracing::info!("vi_body: left native Wardrobe 'Body Studio' tab ({reason}, committed={should_commit})");
 }
 
+// Shared, idempotent close path. Do not call from on_ui_event_cb.
+fn close_wardrobe(reason: &str, now_ms: u64) {
+    IN_WARDROBE.store(false, Ordering::Release);
+    if let Ok(mut s) = SESSION.lock() {
+        s.in_wardrobe = false;
+    }
+    leave_body_tab(reason);
+    RESCAN_AFTER_MS.store(0, Ordering::Release);
+    NEED_SHOP_REDRAW.store(false, Ordering::Release);
+    for d in &ROW_DIRTY {
+        d.store(false, Ordering::Release);
+    }
+    clear_live_items();
+    wardrobe_naked::on_wardrobe_exit(now_ms);
+    SHOP_CTX.store(0, Ordering::Release);
+    tracing::info!("vi_body COMPAT V4: wardrobe session closed ({reason})");
+}
+
+fn finish_pending_wardrobe_close(now_ms: u64) {
+    if WARDROBE_CLOSE_PENDING.swap(false, Ordering::AcqRel) {
+        close_wardrobe("CategoryList cleared", now_ms);
+    }
+}
+
 /// Script-thread 60 Hz tick: drives native `OUTFITS -> Naked` discovery & atomic stripping,
 /// plus smooth hold-repeat Left/Right scrubbing (D-Pad, Left Stick, Arrow keys, or A/D) while
 /// the player is inside our native Wardrobe `"Body Studio"` tab.
 pub fn tick(now_ms: u64) {
+    finish_pending_wardrobe_close(now_ms);
     // Drain any queued save/delete/reset feed toast safely on the game script thread.
     if let Some((title, body)) = PENDING_TOAST.try_lock().ok().and_then(|mut g| g.take()) {
         unsafe {
@@ -2955,7 +3011,9 @@ pub fn tick(now_ms: u64) {
             Err(_) => return,
         };
     wardrobe_naked::tick(now_ms, in_wardrobe, cur_tab, on_tab);
-    if !on_tab {
+    if !on_tab || !in_wardrobe || !IN_WARDROBE.load(Ordering::Acquire)
+        || WARDROBE_CLOSE_PENDING.load(Ordering::Acquire)
+    {
         return;
     }
     if notice_expired {
@@ -3356,6 +3414,18 @@ fn inject_or_sync_root(
         leaf_meta = find_leaf_meta(donor_tab, 0).unwrap_or(tab_meta);
     }
 
+    // Compatibility for the observed Wardrobe Studio catalog variant on build 1.0.2.1.
+    // Only the synthetic VI CBBE nodes use this copy; existing catalog nodes are unchanged.
+    const MODDED_LEAF_META: [u8; 13] = [0xa0, 0x4f, 0x73, 0x70, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const VANILLA_LEAF_META: [u8; 13] = [0x9a, 0x4f, 0xba, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // Keep the original metadata for the OUTFITS helper node; only Body Studio
+    // slider categories require the tested vanilla metadata compatibility fix.
+    let outfits_leaf_meta = leaf_meta;
+    if leaf_meta == MODDED_LEAF_META {
+        tracing::info!("vi_body COMPAT V3: {label} Body Studio leaf meta {leaf_meta:02x?} -> {VANILLA_LEAF_META:02x?}; OUTFITS keeps {outfits_leaf_meta:02x?}");
+        leaf_meta = VANILLA_LEAF_META;
+    }
+
     let mut outfits_ptr = 0usize;
     for i in 0..w_num as usize {
         if let Some(child) = unsafe { rd::<usize>(w_kids + i * 8) } {
@@ -3452,7 +3522,7 @@ fn inject_or_sync_root(
         if !already && o_num < 64 {
             let naked_node: &'static mut CatalogNode = Box::leak(Box::new(CatalogNode {
                 hash: wardrobe_naked::TXT_OUTFIT_NAKED,
-                meta: leaf_meta,
+                meta: outfits_leaf_meta,
                 _pad0: [0; 7],
                 kids: std::ptr::null_mut(),
                 num_kids: 0,
@@ -3503,7 +3573,7 @@ fn inject_or_sync_root(
 }
 
 /// Lazily injects our native `"Body Studio"` tab (`0xBEBE_6000`) and `OUTFITS -> Naked` into BOTH
-/// the Xbox title Safehouse Wardrobe `CatalogRoot`s: `0xD1F7_F979` (Lucia/Mandy/Vicki) and `0x5843_69CB` (Jason).
+/// GTA 6 Safehouse Wardrobe `CatalogRoot`s: `0xD1F7_F979` (Lucia/Mandy/Vicki) and `0x5843_69CB` (Jason).
 fn ensure_wardrobe_tab_injected() {
     let mut tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
     let b = base();
@@ -3563,37 +3633,59 @@ fn read_path(path_arr: usize) -> (u32, [u32; 3]) {
 unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: u32) -> usize {
     let mut resync_tabs = false;
     if is_wardrobe_catalog(catalog) && state::is_enabled() {
-        ensure_wardrobe_tab_injected();
         let (count, elems) = read_path(path_arr);
         let now = crate::now_ms();
         if count == 1 && elems[0] == NODE_WARDROBE {
+            // COMPAT V6: sync only on the top-level Wardrobe category query.
+            // Worker threads also query individual synthetic leaves long after
+            // selection. Never rebuild catalog pointers or refresh labels from
+            // the unconditional prefetch path. Keep the root pre/post BBC sync.
+            finish_pending_wardrobe_close(now);
+            ensure_wardrobe_tab_injected();
             resync_tabs = true;
             IN_WARDROBE.store(true, Ordering::Release);
             clear_live_items();
             if let Ok(mut s) = SESSION.lock() {
                 s.in_wardrobe = true;
                 s.cur_tab = 0;
+                // A new shop must not inherit a switch timestamp from an old screen.
+                s.last_tab_switch_ms = 0;
                 s.active_slot = active_player_slot();
             }
             leave_body_tab("wardrobe opened");
             refresh_all_labels(now);
             wardrobe_naked::on_wardrobe_preloaded();
-        } else if count == 2 && elems[0] == NODE_WARDROBE && elems[1] == TXT_TAB_BODY {
-            let from_switch = SESSION
+        } else if count >= 2 && elems[0] == NODE_WARDROBE && elems[1] == TXT_TAB_BODY {
+            // COMPAT V5: this is the only activation path. A numerical tab index
+            // is only a candidate, not proof that the screen includes our tab.
+            // Wardrobe Studio exposes the same shop events and can have six tabs
+            // with Accessories at the index the old heuristic called Body Studio.
+            let bidx = TREE.lock().map(|t| t.body_tab_idx).unwrap_or(u32::MAX);
+            let (cur_tab, since_switch, from_switch) = SESSION
                 .lock()
-                .is_ok_and(|s| s.in_wardrobe && now.saturating_sub(s.last_tab_switch_ms) <= 250);
+                .map(|s| {
+                    let elapsed = now.saturating_sub(s.last_tab_switch_ms);
+                    (
+                        s.cur_tab,
+                        elapsed,
+                        !s.on_body_tab && s.in_wardrobe
+                            && s.last_tab_switch_ms != 0
+                            && elapsed <= 250
+                            && bidx != u32::MAX
+                            && s.cur_tab == bidx,
+                    )
+                })
+                .unwrap_or((u32::MAX, u64::MAX, false));
             if from_switch {
-                let bidx = TREE.lock().map(|t| t.body_tab_idx).unwrap_or(u32::MAX);
-                if bidx != u32::MAX {
-                    if let Ok(mut s) = SESSION.lock() {
-                        s.cur_tab = bidx;
-                    }
-                }
+                tracing::info!("vi_body COMPAT V5: confirmed Body Studio catalog path={elems:08x?} tab={cur_tab} after {since_switch}ms");
                 enter_body_tab(now);
             }
+            // COMPAT V6: deliberately do not log ignored background queries.
+            // The original catalog call still runs, but this hook does not
+            // resync the injected tree or activate the tab on a prefetch.
         } else if count == 2 && elems[0] == NODE_WARDROBE && elems[1] != TXT_TAB_BODY {
             let bidx = TREE.lock().map(|t| t.body_tab_idx).unwrap_or(u32::MAX);
-            // Never kick the user out of `Body Studio` due to the Xbox title pre-fetching an adjacent tab
+            // Never kick the user out of `Body Studio` due to GTA 6 pre-fetching an adjacent tab
             // (e.g. `OUTFITS`/`ACCESSORIES`) 9ms after switching onto `Body Studio`!
             let from_switch = SESSION.lock().is_ok_and(|s| {
                 s.in_wardrobe
@@ -3604,7 +3696,20 @@ unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: 
                 leave_body_tab("other wardrobe tab queried");
             }
         } else if count >= 3 && elems[0] == NODE_WARDROBE && elems[1] != TXT_TAB_BODY {
-            leave_body_tab("other wardrobe subcategory queried");
+            // Compatibility: background catalog queries must not close Body Studio.
+            // As with adjacent-tab prefetch above, only a confirmed recent switch
+            // to a different visible tab can end the active Body Studio session.
+            let bidx = TREE.lock().map(|t| t.body_tab_idx).unwrap_or(u32::MAX);
+            let from_switch = SESSION.lock().is_ok_and(|s| {
+                s.in_wardrobe
+                    && s.on_body_tab
+                    && bidx != u32::MAX
+                    && s.cur_tab != bidx
+                    && now.saturating_sub(s.last_tab_switch_ms) <= 250
+            });
+            if from_switch {
+                leave_body_tab("other wardrobe subcategory queried (confirmed switch)");
+            }
         }
     }
     let orig: extern "win64" fn(u32, usize, u32) -> usize =
@@ -3650,18 +3755,22 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
             }
         }
     }
-    if channel == CHAN_SHOP_MENU && state::is_enabled() {
+    if channel == CHAN_SHOP_MENU && state::is_enabled()
+        && IN_WARDROBE.load(Ordering::Acquire)
+        && !WARDROBE_CLOSE_PENDING.load(Ordering::Acquire)
+        && SESSION.lock().is_ok_and(|s| s.in_wardrobe)
+    {
         if let Some(ev) = unsafe { rd::<[u32; 6]>(ev_ptr as usize) } {
             let now = crate::now_ms();
             if (ev[0] == EV_ITEM_SELECTED && is_exit_only(ev[2]))
                 || (matches!(ev[0], EV_SCREEN_HOTKEY | EV_HOTKEY_ACTION)
                     && (is_exit_only(ev[1]) || is_exit_only(ev[2])))
             {
-                IN_WARDROBE.store(false, Ordering::Release);
-                if let Ok(mut s) = SESSION.lock() {
-                    s.in_wardrobe = false;
-                }
-                wardrobe_naked::on_wardrobe_exit(now);
+                close_wardrobe("exit hotkey", now);
+                let orig: extern "win64" fn(usize, u32, *const [u32; 6]) =
+                    unsafe { std::mem::transmute(ORIG_PUSH_EVENT.load(Ordering::Acquire)) };
+                orig(mgr, channel, ev_ptr);
+                return;
             }
             let (body_tab_idx, total_tabs) = TREE
                 .lock()
@@ -3676,7 +3785,11 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
                 }
                 wardrobe_naked::on_tab_changed(ev[1], now);
                 if body_tab_idx != u32::MAX && ev[1] == body_tab_idx {
-                    enter_body_tab(now);
+                    // Forward the event; only GET_CATALOG_SUBCATEGORIES with
+                    // the exact Body Studio hash can start the session.
+                    if !SESSION.lock().is_ok_and(|s| s.on_body_tab) {
+                        tracing::info!("vi_body COMPAT V5: tab candidate {} awaiting Body Studio catalog path", ev[1]);
+                    }
                 } else {
                     leave_body_tab("switched tab");
                 }
@@ -3700,11 +3813,15 @@ unsafe extern "win64" fn hook_ui_push_event(mgr: usize, channel: u32, ev_ptr: *c
                     wardrobe_naked::on_tab_changed(next_tab, now);
                 }
                 if body_tab_idx != u32::MAX && next_tab == body_tab_idx {
-                    enter_body_tab(now);
+                    if !SESSION.lock().is_ok_and(|s| s.on_body_tab) {
+                        tracing::info!("vi_body COMPAT V5: tab candidate {next_tab} awaiting Body Studio catalog path");
+                    }
                 } else {
                     leave_body_tab("RB/LB tab switch");
                 }
-            } else if SESSION.lock().is_ok_and(|s| s.on_body_tab) {
+            } else if SESSION.lock().is_ok_and(|s| {
+                s.in_wardrobe && s.on_body_tab && s.cur_tab == body_tab_idx
+            }) {
                 match ev[0] {
                     EV_ITEM_FOCUSED if ev[2] != TAB_GROUP_ID => {
                         let idx = ev[1] as usize;
@@ -3926,7 +4043,10 @@ pub fn install(base_addr: usize) {
             &ORIG_SUBCATS,
         )
     } {
-        Ok(mode) => tracing::info!("vi_body: Wardrobe GET_CATALOG_SUBCATEGORIES hook placed ({mode})"),
+        Ok(mode) => {
+            tracing::info!("vi_body: Wardrobe GET_CATALOG_SUBCATEGORIES hook placed ({mode})");
+            tracing::info!("vi_body COMPAT V6: root-only catalog synchronization active; background query logging disabled");
+        }
         Err(e) => tracing::warn!("vi_body: Wardrobe SUBCATS hook failed: {e}"),
     }
 
