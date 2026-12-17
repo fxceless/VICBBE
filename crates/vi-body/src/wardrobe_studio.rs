@@ -3633,11 +3633,15 @@ fn read_path(path_arr: usize) -> (u32, [u32; 3]) {
 unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: u32) -> usize {
     let mut resync_tabs = false;
     if is_wardrobe_catalog(catalog) && state::is_enabled() {
-        ensure_wardrobe_tab_injected();
         let (count, elems) = read_path(path_arr);
         let now = crate::now_ms();
         if count == 1 && elems[0] == NODE_WARDROBE {
+            // COMPAT V6: sync only on the top-level Wardrobe category query.
+            // Worker threads also query individual synthetic leaves long after
+            // selection. Never rebuild catalog pointers or refresh labels from
+            // the unconditional prefetch path. Keep the root pre/post BBC sync.
             finish_pending_wardrobe_close(now);
+            ensure_wardrobe_tab_injected();
             resync_tabs = true;
             IN_WARDROBE.store(true, Ordering::Release);
             clear_live_items();
@@ -3675,9 +3679,10 @@ unsafe extern "win64" fn hook_cat_subcats(catalog: u32, path_arr: usize, flags: 
             if from_switch {
                 tracing::info!("vi_body COMPAT V5: confirmed Body Studio catalog path={elems:08x?} tab={cur_tab} after {since_switch}ms");
                 enter_body_tab(now);
-            } else if !SESSION.lock().is_ok_and(|s| s.on_body_tab) {
-                tracing::info!("vi_body COMPAT V5: ignored Body Studio background query path={elems:08x?} current={cur_tab} candidate={bidx} after {since_switch}ms");
             }
+            // COMPAT V6: deliberately do not log ignored background queries.
+            // The original catalog call still runs, but this hook does not
+            // resync the injected tree or activate the tab on a prefetch.
         } else if count == 2 && elems[0] == NODE_WARDROBE && elems[1] != TXT_TAB_BODY {
             let bidx = TREE.lock().map(|t| t.body_tab_idx).unwrap_or(u32::MAX);
             // Never kick the user out of `Body Studio` due to GTA 6 pre-fetching an adjacent tab
@@ -4038,7 +4043,10 @@ pub fn install(base_addr: usize) {
             &ORIG_SUBCATS,
         )
     } {
-        Ok(mode) => tracing::info!("vi_body: Wardrobe GET_CATALOG_SUBCATEGORIES hook placed ({mode})"),
+        Ok(mode) => {
+            tracing::info!("vi_body: Wardrobe GET_CATALOG_SUBCATEGORIES hook placed ({mode})");
+            tracing::info!("vi_body COMPAT V6: root-only catalog synchronization active; background query logging disabled");
+        }
         Err(e) => tracing::warn!("vi_body: Wardrobe SUBCATS hook failed: {e}"),
     }
 
