@@ -525,6 +525,7 @@ static PREV_IN_WARDROBE: AtomicBool = AtomicBool::new(false);
 static WARDROBE_EXIT_LOCKED: AtomicBool = AtomicBool::new(false);
 static LAST_WARDROBE_ACTIVE_MS: AtomicU64 = AtomicU64::new(0);
 static PREV_IN_TATTOO_PARLOR: AtomicBool = AtomicBool::new(false);
+static PREV_IN_ANY_NON_WARDROBE_SHOP: AtomicBool = AtomicBool::new(false);
 static PREV_IN_CLOTHING_STORE: AtomicBool = AtomicBool::new(false);
 static PREV_IN_SALON: AtomicBool = AtomicBool::new(false);
 static APPLIED_PEDS: OnceLock<Mutex<HashMap<(usize, u32), AppliedPedState>>> = OnceLock::new();
@@ -689,6 +690,24 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
         if prev_in_salon && !cur_in_salon {
             if let Some(pslot) = player_slot {
                 hair_makeup::adopt_salon_grooming_on_exit(pslot);
+            }
+        }
+        let in_any_non_wardrobe_shop = !in_wardrobe
+            && (cur_in_tattoo_parlor
+                || cur_in_salon
+                || cur_in_clothing_store
+                || active_shop_cat != 0
+                || accessory_guard::is_shop_ui_active(now));
+        let prev_in_any_shop =
+            PREV_IN_ANY_NON_WARDROBE_SHOP.swap(in_any_non_wardrobe_shop, Ordering::AcqRel);
+        if prev_in_any_shop
+            && !in_any_non_wardrobe_shop
+            && !prev_in_tattoo_parlor
+            && !prev_in_clothing_store
+            && !prev_in_salon
+        {
+            if let Some(pslot) = player_slot {
+                hair_makeup::resync_persistent_body_mods_from_ped(pslot);
             }
         }
         let cur_player_ptr = player.unwrap_or(0);
@@ -974,6 +993,8 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                             || (last_native_req > next.last_groom_sync_ms && native_req_settled)));
                 let check_wardrobe_groom = in_wardrobe
                     && allow_bg_persist
+                    && !cur_in_tattoo_parlor
+                    && !cur_in_salon
                     && !hair_makeup::has_pending_groom_apply(now)
                     && groom_due;
                 let check_post_wardrobe_sync = !in_wardrobe
@@ -983,8 +1004,7 @@ unsafe extern "system" fn hook_scr_update_all(ins_count: u32) {
                 let check_persistent_mods = !in_wardrobe
                     && state::is_enabled()
                     && allow_bg_persist
-                    && !cur_in_tattoo_parlor
-                    && !cur_in_salon
+                    && !in_any_non_wardrobe_shop
                     && !check_post_wardrobe_sync
                     && !hair_makeup::is_post_wardrobe_sync_queued(slot, now)
                     && !hair_makeup::has_pending_groom_apply(now)

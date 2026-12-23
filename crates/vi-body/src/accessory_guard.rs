@@ -270,6 +270,12 @@ pub(crate) fn note_shop_ui() {
     clear_save_load_restore("shop_ui");
 }
 
+/// True while any native `SHOP_ROOT` UI (tattoo parlor, salon, clothing store, wardrobe) is active.
+pub(crate) fn is_shop_ui_active(now_ms: u64) -> bool {
+    let t = LAST_SHOP_UI_MS.load(Ordering::Acquire);
+    t != 0 && now_ms.saturating_sub(t) <= SHOP_EXIT_GRACE_MS
+}
+
 /// Called from `wardrobe_studio::on_ui_event_cb` whenever `WeaponWheelRoot` (`0xAAE9_639C`) updates.
 /// Ignores HUD initialization bursts within 2.5 s of a save-load `REQ_APPLY` (`title+0x2772214`)
 /// so load-screen HUD setup never spoofs an intentional Weapon Wheel action.
